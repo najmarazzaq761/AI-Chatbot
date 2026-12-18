@@ -29,9 +29,10 @@ app = FastAPI(title="Nova AI Chatbot")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
+        "https://ai-chatbot-ecru-three-19.vercel.app/",
         "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "https://ai-chatbot-ecru-three-19.vercel.app/"    
+        "http://127.0.0.1:3000"
+          
     ],
     allow_credentials=False,
     allow_methods=["GET", "POST"],
