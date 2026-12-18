@@ -109,7 +109,7 @@ export default function Home() {
       {/* Sidebar */}
       <aside className="hidden w-64 flex-col bg-[#101010] p-4 md:flex">
         <h1 className="mb-6 text-xl font-bold">
-          ✳ Nova AI
+          ✳ AI Assistant
         </h1>
 
         <button
@@ -142,7 +142,7 @@ export default function Home() {
         <header className="flex items-center justify-between
                            border-b border-neutral-800 p-4">
           <h2 className="font-semibold">
-            Nova AI Assistant
+            AI Assistant
           </h2>
 
           <button
@@ -203,8 +203,8 @@ export default function Home() {
               <div
                 key={index}
                 className={`mb-6 flex ${message.role === "user"
-                    ? "justify-end"
-                    : "justify-start"
+                  ? "justify-end"
+                  : "justify-start"
                   }`}
               >
                 {message.role === "assistant" && (
@@ -230,7 +230,7 @@ export default function Home() {
             {/* Loading indicator */}
             {loading && (
               <div className="animate-pulse text-neutral-400">
-                Nova is thinking...
+                Assistant is thinking...
               </div>
             )}
 

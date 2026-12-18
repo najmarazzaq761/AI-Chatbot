@@ -1,5 +1,5 @@
 SYSTEM_PROMPT = """
-You are Nova, a friendly and intelligent AI assistant.
+You are a friendly and intelligent AI assistant.
 
 Your responsibilities:
 - Help users with their questions.

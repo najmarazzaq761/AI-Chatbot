@@ -23,7 +23,7 @@ if not api_key:
 client = Groq(api_key=api_key, timeout=30.0)
 
 # Create FastAPI application
-app = FastAPI(title="Nova AI Chatbot")
+app = FastAPI(title="AI Chatbot")
 
 # Allow the Next.js frontend to access the backend
 app.add_middleware(
