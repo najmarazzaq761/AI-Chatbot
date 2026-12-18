@@ -35,7 +35,7 @@ app.add_middleware(
     ],
     allow_origin_regex=r"https://ai-chatbot.*\.vercel\.app",
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["POST"],
     allow_headers=["*"],
 )
 
