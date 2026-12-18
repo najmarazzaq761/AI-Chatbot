@@ -23,7 +23,7 @@ if not api_key:
 client = Groq(api_key=api_key, timeout=30.0)
 
 # Create FastAPI application
-app = FastAPI(title="AI Chatbot")
+app = FastAPI(title="AI Assistant")
 
 # Allow the Next.js frontend to access the backend
 app.add_middleware(
@@ -43,7 +43,7 @@ app.add_middleware(
 # Define the structure of each message
 class Message(BaseModel):
     role: Literal["user", "assistant"]
-    content: str = Field(min_length=1, max_length=20000)
+    content: str = Field(min_length=1, max_length=2000)
 
 
 # Define the incoming chat request
@@ -91,7 +91,7 @@ def chat(request: ChatRequest):
         completion = client.chat.completions.create(
             model=model,
             messages=messages,
-            temperature=0.7,
+            temperature=0.5,
             max_completion_tokens=2048
         )
 

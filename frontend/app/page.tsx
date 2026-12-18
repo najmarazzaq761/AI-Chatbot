@@ -3,6 +3,8 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 
 type Message = {
   role: "user" | "assistant";
@@ -216,13 +218,38 @@ export default function Home() {
                 )}
 
                 <div
-                  className={`max-w-[85%] whitespace-pre-wrap
-                              break-words leading-relaxed ${message.role === "user"
-                      ? "rounded-2xl bg-neutral-700 px-4 py-3"
-                      : "py-2"
+                  className={`max-w-[85%] break-words leading-relaxed ${message.role === "user"
+                      ? "whitespace-pre-wrap rounded-2xl bg-neutral-700 px-4 py-3"
+                      : "min-w-0 flex-1 py-1 text-neutral-100"
                     }`}
                 >
-                  {message.content}
+                  {message.role === "assistant" ? (
+                    <div className="markdown-body">
+                      <ReactMarkdown
+                        remarkPlugins={[remarkGfm]}
+                        components={{
+                          table: ({ children }) => (
+                            <div className="my-3 overflow-x-auto">
+                              <table>{children}</table>
+                            </div>
+                          ),
+                          a: ({ href, children }) => (
+                            <a
+                              href={href}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            >
+                              {children}
+                            </a>
+                          ),
+                        }}
+                      >
+                        {message.content}
+                      </ReactMarkdown>
+                    </div>
+                  ) : (
+                    message.content
+                  )}
                 </div>
               </div>
             ))}
