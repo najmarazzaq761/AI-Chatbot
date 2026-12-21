@@ -2,13 +2,21 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import type { FormEvent } from "react";
+import type { ChangeEvent, FormEvent } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
 type Message = {
   role: "user" | "assistant";
   content: string;
+  attachments?: string[];
+  sources?: string[];
+};
+
+type UploadedFile = {
+  file_id: string;
+  name: string;
+  chunks: number;
 };
 
 const API_URL = (
@@ -19,9 +27,25 @@ export default function Home() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [pendingFiles, setPendingFiles] = useState<UploadedFile[]>([]);
+  const [hasSessionFiles, setHasSessionFiles] = useState(false);
+  const [sessionId, setSessionId] = useState("");
   const [error, setError] = useState("");
 
   const bottomRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setSessionId(crypto.randomUUID());
+  }, []);
+
+  function getActiveSessionId(): string {
+    if (sessionId) return sessionId;
+    const generated = crypto.randomUUID();
+    setSessionId(generated);
+    return generated;
+  }
 
   // Automatically scroll to the latest message
   useEffect(() => {
@@ -30,18 +54,74 @@ export default function Home() {
     });
   }, [messages, loading]);
 
+  // Upload a PDF, DOCX, or image file to FastAPI for this session
+  async function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file || loading || uploading) return;
+
+    const activeSessionId = getActiveSessionId();
+    const formData = new FormData();
+    formData.append("session_id", activeSessionId);
+    formData.append("file", file);
+
+    setUploading(true);
+    setError("");
+
+    try {
+      const response = await fetch(`${API_URL}/upload`, {
+        method: "POST",
+        body: formData,
+      });
+
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(
+          typeof data.detail === "string"
+            ? data.detail
+            : "Unable to upload file."
+        );
+      }
+
+      const data = await response.json();
+      setPendingFiles((prev) => [
+        ...prev,
+        {
+          file_id: typeof data.file_id === "string" ? data.file_id : "",
+          name: typeof data.filename === "string" ? data.filename : file.name,
+          chunks: typeof data.chunks === "number" ? data.chunks : 0,
+        },
+      ]);
+      setHasSessionFiles(true);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to upload file."
+      );
+    } finally {
+      setUploading(false);
+    }
+  }
+
   // Send the user's message to FastAPI
   async function sendMessage(text: string) {
-    if (!text.trim() || loading) return;
+    if (!text.trim() || loading || uploading) return;
+
+    const activeSessionId = getActiveSessionId();
+    const filesForTurn = pendingFiles;
+    const fileIdsForTurn = filesForTurn
+      .map((f) => f.file_id)
+      .filter((id) => Boolean(id));
 
     const userMessage: Message = {
       role: "user",
       content: text.trim(),
+      attachments: filesForTurn.map((f) => f.name),
     };
 
     const updatedMessages = [...messages, userMessage];
 
     setMessages(updatedMessages);
+    setPendingFiles([]);
     setInput("");
     setLoading(true);
     setError("");
@@ -53,7 +133,12 @@ export default function Home() {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          messages: updatedMessages,
+          session_id: activeSessionId,
+          file_ids: fileIdsForTurn.length > 0 ? fileIdsForTurn : null,
+          messages: updatedMessages.map(({ role, content }) => ({
+            role,
+            content,
+          })),
         }),
       });
 
@@ -72,6 +157,7 @@ export default function Home() {
       const assistantMessage: Message = {
         role: "assistant",
         content: data.reply,
+        sources: Array.isArray(data.sources) ? data.sources : [],
       };
 
       setMessages([...updatedMessages, assistantMessage]);
@@ -82,8 +168,9 @@ export default function Home() {
           : "Something went wrong."
       );
 
-      // Restore the message so the user can retry
+      // Restore the message and pending attachments so the user can retry
       setMessages(messages);
+      setPendingFiles(filesForTurn);
       setInput(text);
     } finally {
       setLoading(false);
@@ -96,11 +183,20 @@ export default function Home() {
     void sendMessage(input);
   }
 
-  // Start a fresh conversation
+  // Start a fresh conversation and clear session vectors
   function newChat() {
-    if (loading) return;
+    if (loading || uploading) return;
 
+    if (hasSessionFiles && sessionId) {
+      void fetch(`${API_URL}/session/${encodeURIComponent(sessionId)}`, {
+        method: "DELETE",
+      }).catch(() => {});
+    }
+
+    setSessionId(crypto.randomUUID());
     setMessages([]);
+    setPendingFiles([]);
+    setHasSessionFiles(false);
     setInput("");
     setError("");
   }
@@ -116,7 +212,7 @@ export default function Home() {
 
         <button
           onClick={newChat}
-          disabled={loading}
+          disabled={loading || uploading}
           className="rounded-lg border border-neutral-700
                      p-3 text-left hover:bg-neutral-800
                      disabled:opacity-50"
@@ -132,8 +228,12 @@ export default function Home() {
           General AI Assistant
         </p>
 
+        <p className="mt-2 text-xs text-neutral-500">
+          Supports PDF, DOCX & Image OCR
+        </p>
+
         <div className="mt-auto text-sm text-neutral-500">
-          Powered by Groq
+          Powered by Groq & Pinecone
         </div>
       </aside>
 
@@ -149,7 +249,7 @@ export default function Home() {
 
           <button
             onClick={newChat}
-            disabled={loading}
+            disabled={loading || uploading}
             className="rounded-lg border border-neutral-700
                        px-3 py-2 text-sm md:hidden
                        disabled:opacity-50"
@@ -224,31 +324,59 @@ export default function Home() {
                     }`}
                 >
                   {message.role === "assistant" ? (
-                    <div className="markdown-body">
-                      <ReactMarkdown
-                        remarkPlugins={[remarkGfm]}
-                        components={{
-                          table: ({ children }) => (
-                            <div className="my-3 overflow-x-auto">
-                              <table>{children}</table>
-                            </div>
-                          ),
-                          a: ({ href, children }) => (
-                            <a
-                              href={href}
-                              target="_blank"
-                              rel="noopener noreferrer"
+                    <>
+                      <div className="markdown-body">
+                        <ReactMarkdown
+                          remarkPlugins={[remarkGfm]}
+                          components={{
+                            table: ({ children }) => (
+                              <div className="my-3 overflow-x-auto">
+                                <table>{children}</table>
+                              </div>
+                            ),
+                            a: ({ href, children }) => (
+                              <a
+                                href={href}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                {children}
+                              </a>
+                            ),
+                          }}
+                        >
+                          {message.content}
+                        </ReactMarkdown>
+                      </div>
+                      {message.sources && message.sources.length > 0 && (
+                        <div className="mt-3 flex flex-wrap gap-1.5">
+                          {message.sources.map((src) => (
+                            <span
+                              key={src}
+                              className="rounded-md border border-neutral-700 bg-neutral-800/80 px-2 py-0.5 text-xs text-neutral-400"
                             >
-                              {children}
-                            </a>
-                          ),
-                        }}
-                      >
-                        {message.content}
-                      </ReactMarkdown>
-                    </div>
+                              {src}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </>
                   ) : (
-                    message.content
+                    <>
+                      {message.attachments && message.attachments.length > 0 && (
+                        <div className="mb-1.5 flex flex-wrap gap-1.5">
+                          {message.attachments.map((fileName, idx) => (
+                            <span
+                              key={`${fileName}-${idx}`}
+                              className="rounded-md bg-neutral-800/90 px-2 py-0.5 text-xs text-neutral-300"
+                            >
+                              📎 {fileName}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {message.content}
+                    </>
                   )}
                 </div>
               </div>
@@ -268,11 +396,39 @@ export default function Home() {
         {/* Message input */}
         <div className="mx-auto w-full max-w-3xl px-4 pb-4">
 
+          {pendingFiles.length > 0 && (
+            <div className="mb-2 flex flex-wrap gap-2">
+              {pendingFiles.map((file, idx) => (
+                <span
+                  key={`${file.file_id || file.name}-${idx}`}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-700/60 bg-neutral-800 px-2.5 py-1 text-xs text-neutral-200"
+                >
+                  <span>📎 {file.name}</span>
+                  <span className="text-neutral-400">({file.chunks} chunks)</span>
+                </span>
+              ))}
+            </div>
+          )}
+
+          {uploading && (
+            <p className="mb-2 animate-pulse text-xs text-neutral-400">
+              Processing and indexing file...
+            </p>
+          )}
+
           {error && (
             <p role="alert" className="mb-3 text-sm text-red-400">
               {error}
             </p>
           )}
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".pdf,.docx,.png,.jpg,.jpeg"
+            onChange={(event) => void handleFileChange(event)}
+            className="hidden"
+          />
 
           <form
             onSubmit={handleSubmit}
@@ -280,10 +436,25 @@ export default function Home() {
                        border border-neutral-700
                        bg-neutral-800 p-3"
           >
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={loading || uploading}
+              title="Upload PDF, DOCX, or Image (PNG/JPG/JPEG)"
+              aria-label="Upload document or image"
+              className="flex h-10 w-10 shrink-0 items-center justify-center
+                         rounded-xl border border-neutral-600
+                         text-lg text-neutral-200
+                         hover:bg-neutral-700
+                         disabled:opacity-30"
+            >
+              +
+            </button>
+
             <textarea
               value={input}
               onChange={(event) => setInput(event.target.value)}
-              placeholder="Ask anything..."
+              placeholder="Ask anything or upload a PDF, DOCX, or image..."
               aria-label="Your message"
               rows={2}
               maxLength={20000}
@@ -305,7 +476,7 @@ export default function Home() {
             <button
               type="submit"
               aria-label="Send message"
-              disabled={loading || !input.trim()}
+              disabled={loading || uploading || !input.trim()}
               className="h-10 w-10 shrink-0 rounded-xl
                          bg-white text-xl font-bold text-black
                          hover:bg-neutral-200

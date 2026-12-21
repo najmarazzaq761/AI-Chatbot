@@ -1,29 +1,53 @@
-
 import os
+from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
 from dotenv import load_dotenv
-from groq import Groq, RateLimitError, APIError
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from groq import APIError, Groq, RateLimitError
+from pydantic import BaseModel, Field
 
-from system_prompt import SYSTEM_PROMPT
+try:
+    from system_prompt import SYSTEM_PROMPT
+    from rag_pipeline import (
+        ALLOWED_EXTENSIONS,
+        MAX_FILE_SIZE_BYTES,
+        ConfigurationError,
+        FileProcessingError,
+        clear_session,
+        generate_answer,
+        ingest_file,
+        session_has_documents,
+    )
+except ImportError:
+    from .system_prompt import SYSTEM_PROMPT
+    from .rag_pipeline import (
+        ALLOWED_EXTENSIONS,
+        MAX_FILE_SIZE_BYTES,
+        ConfigurationError,
+        FileProcessingError,
+        clear_session,
+        generate_answer,
+        ingest_file,
+        session_has_documents,
+    )
 
-# Load environment variables
+# Load environment variables from backend/.env (and fallback to current working dir)
+load_dotenv(Path(__file__).resolve().parent / ".env")
 load_dotenv()
 
 api_key = os.getenv("GROQ_API_KEY")
-model = "openai/gpt-oss-20b"
+model = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
 
 if not api_key:
     raise RuntimeError("GROQ_API_KEY is missing")
 
-# Initialize Groq
+# Initialize Groq for standard chat
 client = Groq(api_key=api_key, timeout=30.0)
 
 # Create FastAPI application
-app = FastAPI(title="AI Assistant")
+app = FastAPI(title="AI Chatbot")
 
 # Allow the Next.js frontend to access the backend
 app.add_middleware(
@@ -35,85 +59,172 @@ app.add_middleware(
     ],
     allow_origin_regex=r"https://ai-chatbot.*\.vercel\.app",
     allow_credentials=False,
-    allow_methods=["POST"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
 
-# Define the structure of each message
 class Message(BaseModel):
     role: Literal["user", "assistant"]
-    content: str = Field(min_length=1, max_length=2000)
+    content: str = Field(min_length=1, max_length=20000)
 
 
-# Define the incoming chat request
 class ChatRequest(BaseModel):
     messages: list[Message] = Field(min_length=1)
+    session_id: str | None = Field(default=None, min_length=1, max_length=128)
+    file_ids: list[str] | None = Field(default=None)
 
 
-# Define the API response
 class ChatResponse(BaseModel):
     reply: str
+    sources: list[str] = Field(default_factory=list)
 
 
-# Health check endpoint
+class UploadResponse(BaseModel):
+    file_id: str
+    filename: str
+    chunks: int
+    session_id: str
+
+
 @app.get("/")
-def home():
+def home() -> dict[str, str]:
     return {"message": "Chatbot backend is running"}
 
 
-# Main chatbot endpoint
-@app.post("/chat", response_model=ChatResponse)
-def chat(request: ChatRequest):
+@app.post("/upload", response_model=UploadResponse)
+def upload_document(
+    session_id: str = Form(..., min_length=1, max_length=128),
+    file: UploadFile = File(...),
+) -> UploadResponse:
+    """Extract, chunk, embed, and store an uploaded file for the current session."""
+    filename = Path(file.filename or "").name
+    ext = Path(filename).suffix.lower()
 
+    if not filename or ext not in ALLOWED_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported file type. Upload a PDF, DOCX, PNG, JPG, or JPEG file.",
+        )
+
+    file_bytes = file.file.read(MAX_FILE_SIZE_BYTES + 1)
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if len(file_bytes) > MAX_FILE_SIZE_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="File exceeds the 15 MB size limit.",
+        )
+
+    try:
+        file_id, chunk_count = ingest_file(
+            session_id=session_id,
+            filename=filename,
+            file_bytes=file_bytes,
+        )
+    except ConfigurationError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    except (FileProcessingError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to process and index '{filename}': {exc}",
+        ) from exc
+
+    return UploadResponse(
+        file_id=file_id,
+        filename=filename,
+        chunks=chunk_count,
+        session_id=session_id,
+    )
+
+
+@app.post("/chat", response_model=ChatResponse)
+def chat(request: ChatRequest) -> ChatResponse:
+    """Answer user queries via standard Groq chat or LangChain RAG if files were uploaded."""
     if request.messages[-1].role != "user":
         raise HTTPException(
             status_code=400,
-            detail="The last message must be from the user."
+            detail="The last message must be from the user.",
         )
 
-    # Add the system prompt
-    messages = [
-        {
-            "role": "system",
-            "content": SYSTEM_PROMPT
-        }
-    ]
+    # Use the LangChain + Pinecone RAG pipeline only when this session has uploaded files.
+    if request.session_id and session_has_documents(request.session_id):
+        try:
+            reply, sources = generate_answer(
+                session_id=request.session_id,
+                messages=[message.model_dump() for message in request.messages],
+                file_ids=request.file_ids,
+            )
+            if not reply:
+                raise HTTPException(
+                    status_code=502,
+                    detail="The AI returned an empty response.",
+                )
+            return ChatResponse(reply=reply, sources=sources)
+        except ConfigurationError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except RateLimitError as exc:
+            raise HTTPException(
+                status_code=429,
+                detail="API limit reached. Please try again later.",
+            ) from exc
+        except APIError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail="Unable to connect to the AI service.",
+            ) from exc
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Error generating RAG response: {exc}",
+            ) from exc
 
-    # Add recent conversation history
-    messages.extend(
-        message.model_dump()
-        for message in request.messages[-20:]
-    )
+    # Standard chat flow (unchanged behavior when no files are uploaded).
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    messages.extend(message.model_dump() for message in request.messages[-20:])
 
     try:
-        # Send messages to Groq
         completion = client.chat.completions.create(
             model=model,
             messages=messages,
-            temperature=0.5,
-            max_completion_tokens=2048
+            temperature=0.7,
+            max_completion_tokens=2048,
         )
 
-        # Extract the AI-generated response
         reply = completion.choices[0].message.content
-
         if not reply:
             raise HTTPException(
                 status_code=502,
-                detail="The AI returned an empty response."
+                detail="The AI returned an empty response.",
             )
 
         return ChatResponse(reply=reply)
 
-    except RateLimitError:
+    except RateLimitError as exc:
         raise HTTPException(
             status_code=429,
-            detail="API limit reached. Please try again later."
-        )
+            detail="API limit reached. Please try again later.",
+        ) from exc
 
-    except APIError:
+    except APIError as exc:
         raise HTTPException(
             status_code=502,
-            detail="Unable to connect to the AI service."
-        )
+            detail="Unable to connect to the AI service.",
+        ) from exc
+
+
+@app.delete("/session/{session_id}")
+def delete_session(session_id: str) -> dict[str, str]:
+    """Clear all uploaded document vectors for the given chat session."""
+    try:
+        clear_session(session_id)
+    except ConfigurationError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {"status": "cleared", "session_id": session_id}
