@@ -5,7 +5,7 @@ import time
 import uuid
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Iterable, Literal, Sequence
+from typing import Any, Iterable, Iterator, Literal, Sequence
 
 import pymupdf
 from docx import Document as DocxDocument
@@ -526,13 +526,12 @@ def _format_docs_and_sources(docs: list[Document]) -> tuple[str, list[str]]:
     return "\n\n---\n\n".join(formatted_chunks), sources
 
 
-def _invoke_chat_chain(
+def _build_chat_chain(
     system_template: str,
-    variables: dict[str, Any],
     *,
     use_gemini: bool = False,
-) -> str:
-    """Build and invoke a LangChain LCEL chat chain with Groq or Gemini."""
+):
+    """Build a LangChain LCEL chat chain with Groq or Gemini."""
     prompt = ChatPromptTemplate.from_messages(
         [
             ("system", system_template),
@@ -541,7 +540,17 @@ def _invoke_chat_chain(
         ]
     )
     llm = get_gemini_llm() if use_gemini else get_llm()
-    chain = prompt | llm | StrOutputParser()
+    return prompt | llm | StrOutputParser()
+
+
+def _invoke_chat_chain(
+    system_template: str,
+    variables: dict[str, Any],
+    *,
+    use_gemini: bool = False,
+) -> str:
+    """Build and invoke a LangChain LCEL chat chain with Groq or Gemini."""
+    chain = _build_chat_chain(system_template, use_gemini=use_gemini)
     return chain.invoke(variables).strip()
 
 
@@ -612,12 +621,12 @@ def _is_image_context(docs: list[Document]) -> bool:
     return top_meta.get("file_type") == "image" or top_meta.get("type") == "image_ocr"
 
 
-def generate_answer(
+def _prepare_rag_execution(
     session_id: str,
     messages: Sequence[dict[str, str]],
     file_ids: Sequence[str] | None = None,
-) -> tuple[str, list[str]]:
-    """Route and answer the query via Groq (text/document) or Gemini (image)."""
+) -> tuple[str, dict[str, Any], bool, list[str]]:
+    """Resolve routing, retrieval, prompt template, and LLM selection for a query."""
     recent_messages = list(messages[-20:])
     latest_question = recent_messages[-1]["content"]
     history = _to_langchain_history(recent_messages[:-1])
@@ -648,33 +657,76 @@ def generate_answer(
             # context so prior uploaded files do not leak into the answer.
             turn_history = [] if scoped_file_ids else history
             use_gemini = route == "image" or _is_image_context(retrieved_docs)
-            reply = _invoke_chat_chain(
+            return (
                 system_prompt,
                 {
                     "context": context_text,
                     "history": turn_history,
                     "input": latest_question,
                 },
-                use_gemini=use_gemini,
+                use_gemini,
+                sources,
             )
-            return reply, sources
 
         if scoped_file_ids:
             # A file was specifically uploaded for this turn, but yielded no matching chunks.
-            reply = _invoke_chat_chain(
+            return (
                 SCOPED_RAG_SYSTEM_PROMPT,
                 {
                     "context": "No matching text was retrieved from the newly uploaded file.",
                     "history": [],
                     "input": latest_question,
                 },
-                use_gemini=(route == "image"),
+                route == "image",
+                [],
             )
-            return reply, []
 
-    reply = _invoke_chat_chain(
+    return (
         _ESCAPED_SYSTEM_PROMPT,
         {"history": history, "input": latest_question},
-        use_gemini=False,
+        False,
+        [],
     )
-    return reply, []
+
+
+def generate_answer(
+    session_id: str,
+    messages: Sequence[dict[str, str]],
+    file_ids: Sequence[str] | None = None,
+) -> tuple[str, list[str]]:
+    """Route and answer the query via Groq (text/document) or Gemini (image)."""
+    system_prompt, variables, use_gemini, sources = _prepare_rag_execution(
+        session_id=session_id,
+        messages=messages,
+        file_ids=file_ids,
+    )
+    reply = _invoke_chat_chain(
+        system_prompt,
+        variables,
+        use_gemini=use_gemini,
+    )
+    return reply, sources
+
+
+def stream_answer(
+    session_id: str,
+    messages: Sequence[dict[str, str]],
+    file_ids: Sequence[str] | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Stream tokens via LangChain LCEL, then yield final sources."""
+    system_prompt, variables, use_gemini, sources = _prepare_rag_execution(
+        session_id=session_id,
+        messages=messages,
+        file_ids=file_ids,
+    )
+    chain = _build_chat_chain(system_prompt, use_gemini=use_gemini)
+    emitted = False
+    for chunk in chain.stream(variables):
+        if chunk:
+            emitted = True
+            yield {"type": "token", "content": chunk}
+
+    if not emitted:
+        raise RuntimeError("The AI returned an empty response.")
+
+    yield {"type": "done", "sources": sources}

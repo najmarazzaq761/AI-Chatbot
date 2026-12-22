@@ -102,7 +102,7 @@ export default function Home() {
     }
   }
 
-  // Send the user's message to FastAPI
+  // Send the user's message to FastAPI and stream the SSE response
   async function sendMessage(text: string) {
     if (!text.trim() || loading || uploading) return;
 
@@ -127,7 +127,7 @@ export default function Home() {
     setError("");
 
     try {
-      const response = await fetch(`${API_URL}/chat`, {
+      const response = await fetch(`${API_URL}/chat/stream`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -152,15 +152,86 @@ export default function Home() {
         );
       }
 
-      const data = await response.json();
+      if (!response.body) {
+        throw new Error("Streaming is not supported by this browser.");
+      }
 
-      const assistantMessage: Message = {
-        role: "assistant",
-        content: data.reply,
-        sources: Array.isArray(data.sources) ? data.sources : [],
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let streamedReply = "";
+      let finalSources: string[] = [];
+
+      const processEventBlock = (block: string) => {
+        const dataLines = block
+          .split(/\r?\n/)
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).trimStart());
+
+        if (dataLines.length === 0) return;
+
+        const payload = JSON.parse(dataLines.join("\n")) as {
+          type?: string;
+          content?: string;
+          sources?: unknown;
+          detail?: string;
+        };
+
+        if (payload.type === "error") {
+          throw new Error(payload.detail || "Unable to get a response.");
+        }
+
+        if (payload.type === "token" && typeof payload.content === "string") {
+          streamedReply += payload.content;
+          setMessages([
+            ...updatedMessages,
+            {
+              role: "assistant",
+              content: streamedReply,
+              sources: finalSources,
+            },
+          ]);
+        }
+
+        if (payload.type === "done") {
+          finalSources = Array.isArray(payload.sources)
+            ? payload.sources.filter(
+                (src): src is string => typeof src === "string"
+              )
+            : [];
+          setMessages([
+            ...updatedMessages,
+            {
+              role: "assistant",
+              content: streamedReply,
+              sources: finalSources,
+            },
+          ]);
+        }
       };
 
-      setMessages([...updatedMessages, assistantMessage]);
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const blocks = buffer.split(/\r?\n\r?\n/);
+        buffer = blocks.pop() ?? "";
+
+        for (const block of blocks) {
+          if (block.trim()) {
+            processEventBlock(block);
+          }
+        }
+      }
+
+      if (buffer.trim()) {
+        processEventBlock(buffer);
+      }
+
+      if (!streamedReply) {
+        throw new Error("The AI returned an empty response.");
+      }
     } catch (err) {
       setError(
         err instanceof Error
@@ -382,8 +453,8 @@ export default function Home() {
               </div>
             ))}
 
-            {/* Loading indicator */}
-            {loading && (
+            {/* Loading indicator before first streamed token */}
+            {loading && messages[messages.length - 1]?.role !== "assistant" && (
               <div className="animate-pulse text-neutral-400">
                 Assistant is thinking...
               </div>

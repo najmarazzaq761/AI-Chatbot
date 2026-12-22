@@ -1,10 +1,12 @@
+import json
 import os
 from pathlib import Path
-from typing import Literal
+from typing import Iterator, Literal
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from groq import APIError, Groq, RateLimitError
 from pydantic import BaseModel, Field
 
@@ -19,6 +21,7 @@ try:
         generate_answer,
         ingest_file,
         session_has_documents,
+        stream_answer,
     )
 except ImportError:
     from .system_prompt import SYSTEM_PROMPT
@@ -31,6 +34,7 @@ except ImportError:
         generate_answer,
         ingest_file,
         session_has_documents,
+        stream_answer,
     )
 
 # Load environment variables from backend/.env (and fallback to current working dir)
@@ -215,6 +219,86 @@ def chat(request: ChatRequest) -> ChatResponse:
             status_code=502,
             detail="Unable to connect to the AI service.",
         ) from exc
+
+
+def _sse_event(payload: dict) -> str:
+    """Format a dictionary as a single Server-Sent Event frame."""
+    return f"data: {json.dumps(payload)}\n\n"
+
+
+@app.post("/chat/stream")
+def chat_stream(request: ChatRequest) -> StreamingResponse:
+    """Stream AI responses over Server-Sent Events (SSE)."""
+    if request.messages[-1].role != "user":
+        raise HTTPException(
+            status_code=400,
+            detail="The last message must be from the user.",
+        )
+
+    use_rag = bool(request.session_id and session_has_documents(request.session_id))
+    serialized_messages = [message.model_dump() for message in request.messages]
+
+    def event_generator() -> Iterator[str]:
+        try:
+            if use_rag and request.session_id:
+                for event in stream_answer(
+                    session_id=request.session_id,
+                    messages=serialized_messages,
+                    file_ids=request.file_ids,
+                ):
+                    yield _sse_event(event)
+                return
+
+            # Standard Groq streaming chat flow when no files are uploaded.
+            messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+            messages.extend(serialized_messages[-20:])
+
+            stream = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=0.7,
+                max_completion_tokens=2048,
+                stream=True,
+            )
+
+            emitted = False
+            for chunk in stream:
+                delta = chunk.choices[0].delta.content if chunk.choices else None
+                if delta:
+                    emitted = True
+                    yield _sse_event({"type": "token", "content": delta})
+
+            if not emitted:
+                yield _sse_event(
+                    {"type": "error", "detail": "The AI returned an empty response."}
+                )
+                return
+
+            yield _sse_event({"type": "done", "sources": []})
+        except ConfigurationError as exc:
+            yield _sse_event({"type": "error", "detail": str(exc)})
+        except RateLimitError:
+            yield _sse_event(
+                {"type": "error", "detail": "API limit reached. Please try again later."}
+            )
+        except APIError:
+            yield _sse_event(
+                {"type": "error", "detail": "Unable to connect to the AI service."}
+            )
+        except Exception as exc:
+            yield _sse_event(
+                {"type": "error", "detail": f"Error generating response: {exc}"}
+            )
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.delete("/session/{session_id}")
