@@ -5,7 +5,7 @@ import time
 import uuid
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Literal, Sequence
 
 import pymupdf
 from docx import Document as DocxDocument
@@ -15,7 +15,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.vectorstores import VectorStore
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 from langchain_groq import ChatGroq
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from PIL import Image
@@ -35,6 +35,7 @@ ALLOWED_EXTENSIONS = {".pdf", ".docx", ".png", ".jpg", ".jpeg"}
 MAX_FILE_SIZE_BYTES = 15 * 1024 * 1024  # 15 MB
 
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+GEMINI_CHAT_MODEL = os.getenv("GEMINI_CHAT_MODEL", "gemini-3.5-flash-lite")
 GEMINI_EMBEDDING_MODEL = os.getenv(
     "GEMINI_EMBEDDING_MODEL", "gemini-embedding-2-preview"
 )
@@ -43,8 +44,33 @@ PINECONE_CLOUD = os.getenv("PINECONE_CLOUD", "aws")
 PINECONE_REGION = os.getenv("PINECONE_REGION", "us-east-1")
 DEFAULT_EMBEDDING_DIMENSION = int(os.getenv("PINECONE_DIMENSION", "768"))
 
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
+DOCUMENT_EXTENSIONS = {".pdf", ".docx"}
+_IMAGE_KEYWORDS = (
+    "image",
+    "photo",
+    "picture",
+    "pic",
+    "screenshot",
+    "diagram",
+    "chart",
+    "ocr",
+    "png",
+    "jpg",
+    "jpeg",
+)
+_DOCUMENT_KEYWORDS = (
+    "pdf",
+    "doc",
+    "docx",
+    "document",
+    "report",
+    "page",
+)
+
 _ESCAPED_SYSTEM_PROMPT = SYSTEM_PROMPT.strip().replace("{", "{{").replace("}", "}}")
 _ACTIVE_RAG_SESSIONS: set[str] = set()
+_SESSION_FILES: dict[str, dict[str, dict[str, str]]] = {}
 
 RAG_SYSTEM_PROMPT = f"""{_ESCAPED_SYSTEM_PROMPT}
 
@@ -102,6 +128,23 @@ def get_llm() -> ChatGroq:
         temperature=0.7,
         max_tokens=2048,
         request_timeout=30.0,
+    )
+
+
+@lru_cache(maxsize=1)
+def get_gemini_llm() -> ChatGoogleGenerativeAI:
+    """Return a cached Gemini chat model for image-based queries."""
+    gemini_api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    if not gemini_api_key:
+        raise ConfigurationError(
+            "GEMINI_API_KEY (or GOOGLE_API_KEY) is missing in environment variables."
+        )
+    return ChatGoogleGenerativeAI(
+        model=GEMINI_CHAT_MODEL,
+        google_api_key=gemini_api_key,
+        temperature=0.7,
+        max_output_tokens=2048,
+        timeout=30.0,
     )
 
 
@@ -368,6 +411,14 @@ def extract_documents(file_bytes: bytes, filename: str) -> list[Document]:
     return docs
 
 
+def _get_file_type(filename: str) -> Literal["image", "document"]:
+    """Classify an uploaded filename as 'image' or 'document'."""
+    ext = Path(filename).suffix.lower()
+    if ext in IMAGE_EXTENSIONS:
+        return "image"
+    return "document"
+
+
 def ingest_file(session_id: str, filename: str, file_bytes: bytes) -> tuple[str, int]:
     """Extract, chunk, embed, and store a file in the session's Pinecone namespace."""
     docs = extract_documents(file_bytes=file_bytes, filename=filename)
@@ -381,13 +432,20 @@ def ingest_file(session_id: str, filename: str, file_bytes: bytes) -> tuple[str,
 
     namespace = sanitize_session_id(session_id)
     file_id = str(uuid.uuid4())
+    file_type = _get_file_type(filename)
+
     for chunk in chunks:
         chunk.metadata["session_id"] = namespace
         chunk.metadata["file_id"] = file_id
+        chunk.metadata["file_type"] = file_type
 
     vector_store = get_vector_store(namespace)
     vector_store.add_documents(chunks)
     _ACTIVE_RAG_SESSIONS.add(namespace)
+    _SESSION_FILES.setdefault(namespace, {})[file_id] = {
+        "filename": filename,
+        "file_type": file_type,
+    }
     return file_id, len(chunks)
 
 
@@ -426,6 +484,7 @@ def clear_session(session_id: str) -> None:
     """Delete all vectors stored under the given session's Pinecone namespace."""
     namespace = sanitize_session_id(session_id)
     _ACTIVE_RAG_SESSIONS.discard(namespace)
+    _SESSION_FILES.pop(namespace, None)
 
     if not os.getenv("PINECONE_API_KEY"):
         return
@@ -470,8 +529,10 @@ def _format_docs_and_sources(docs: list[Document]) -> tuple[str, list[str]]:
 def _invoke_chat_chain(
     system_template: str,
     variables: dict[str, Any],
+    *,
+    use_gemini: bool = False,
 ) -> str:
-    """Build and invoke a LangChain LCEL chat chain."""
+    """Build and invoke a LangChain LCEL chat chain with Groq or Gemini."""
     prompt = ChatPromptTemplate.from_messages(
         [
             ("system", system_template),
@@ -479,8 +540,76 @@ def _invoke_chat_chain(
             ("human", "{input}"),
         ]
     )
-    chain = prompt | get_llm() | StrOutputParser()
+    llm = get_gemini_llm() if use_gemini else get_llm()
+    chain = prompt | llm | StrOutputParser()
     return chain.invoke(variables).strip()
+
+
+def _contains_keyword(text: str, keywords: tuple[str, ...]) -> bool:
+    """Check whether any whole word or extension keyword appears in the prompt."""
+    lowered = text.lower()
+    return any(re.search(rf"\b{re.escape(kw)}\b", lowered) for kw in keywords)
+
+
+def route_prompt(
+    session_id: str,
+    prompt_text: str,
+    file_ids: Sequence[str] | None = None,
+) -> tuple[Literal["text", "document", "image"], dict[str, Any] | None]:
+    """Route a prompt using Python conditionals to text/document (Groq) or image (Gemini)."""
+    if not session_has_documents(session_id):
+        return "text", None
+
+    namespace = sanitize_session_id(session_id)
+    session_files = _SESSION_FILES.get(namespace, {})
+    scoped_file_ids = [fid for fid in (file_ids or []) if fid]
+
+    if scoped_file_ids:
+        metadata_filter: dict[str, Any] = {"file_id": {"$in": scoped_file_ids}}
+        attached_types = {
+            session_files[fid]["file_type"]
+            for fid in scoped_file_ids
+            if fid in session_files
+        }
+        if "image" in attached_types:
+            return "image", metadata_filter
+        if "document" in attached_types:
+            return "document", metadata_filter
+        # Fallback if _SESSION_FILES wasn't populated (e.g. after a server restart);
+        # generate_answer will inspect retrieved chunk metadata to route to Gemini/Groq.
+        return "document", metadata_filter
+
+    has_images = any(info["file_type"] == "image" for info in session_files.values())
+    has_documents = any(info["file_type"] == "document" for info in session_files.values())
+
+    lowered_prompt = prompt_text.lower()
+    mentions_image_file = any(
+        info["file_type"] == "image" and info["filename"].lower() in lowered_prompt
+        for info in session_files.values()
+    )
+    mentions_doc_file = any(
+        info["file_type"] == "document" and info["filename"].lower() in lowered_prompt
+        for info in session_files.values()
+    )
+
+    if has_images and (mentions_image_file or _contains_keyword(prompt_text, _IMAGE_KEYWORDS)):
+        return "image", {"file_type": {"$eq": "image"}}
+
+    if has_documents and (mentions_doc_file or _contains_keyword(prompt_text, _DOCUMENT_KEYWORDS)):
+        return "document", {"file_type": {"$eq": "document"}}
+
+    if has_images and not has_documents:
+        return "image", None
+
+    return "document", None
+
+
+def _is_image_context(docs: list[Document]) -> bool:
+    """Return True if retrieved chunks came from an image (OCR)."""
+    if not docs:
+        return False
+    top_meta = docs[0].metadata
+    return top_meta.get("file_type") == "image" or top_meta.get("type") == "image_ocr"
 
 
 def generate_answer(
@@ -488,17 +617,22 @@ def generate_answer(
     messages: Sequence[dict[str, str]],
     file_ids: Sequence[str] | None = None,
 ) -> tuple[str, list[str]]:
-    """Generate a response using LangChain LCEL, scoping to file_ids when provided."""
+    """Route and answer the query via Groq (text/document) or Gemini (image)."""
     recent_messages = list(messages[-20:])
     latest_question = recent_messages[-1]["content"]
     history = _to_langchain_history(recent_messages[:-1])
 
     scoped_file_ids = [fid for fid in (file_ids or []) if fid]
+    route, metadata_filter = route_prompt(
+        session_id=session_id,
+        prompt_text=latest_question,
+        file_ids=scoped_file_ids,
+    )
 
-    if session_has_documents(session_id):
+    if route != "text":
         search_kwargs: dict[str, Any] = {"k": 4}
-        if scoped_file_ids:
-            search_kwargs["metadata_filter"] = {"file_id": {"$in": scoped_file_ids}}
+        if metadata_filter:
+            search_kwargs["metadata_filter"] = metadata_filter
 
         retriever = get_vector_store(session_id).as_retriever(
             search_kwargs=search_kwargs
@@ -513,6 +647,7 @@ def generate_answer(
             # When a new file was uploaded for this turn, drop older turns' document
             # context so prior uploaded files do not leak into the answer.
             turn_history = [] if scoped_file_ids else history
+            use_gemini = route == "image" or _is_image_context(retrieved_docs)
             reply = _invoke_chat_chain(
                 system_prompt,
                 {
@@ -520,6 +655,7 @@ def generate_answer(
                     "history": turn_history,
                     "input": latest_question,
                 },
+                use_gemini=use_gemini,
             )
             return reply, sources
 
@@ -532,11 +668,13 @@ def generate_answer(
                     "history": [],
                     "input": latest_question,
                 },
+                use_gemini=(route == "image"),
             )
             return reply, []
 
     reply = _invoke_chat_chain(
         _ESCAPED_SYSTEM_PROMPT,
         {"history": history, "input": latest_question},
+        use_gemini=False,
     )
     return reply, []
