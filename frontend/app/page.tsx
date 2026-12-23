@@ -3,8 +3,18 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { ChangeEvent, FormEvent } from "react";
+import { useRouter } from "next/navigation";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { supabase } from "@/lib/supabase";
+import {
+  deleteChat,
+  ensureChatExists,
+  fetchChatMessages,
+  fetchUserChats,
+  saveMessage,
+} from "@/lib/chatStorage";
+import type { ChatSummary } from "@/lib/chatStorage";
 
 type Message = {
   role: "user" | "assistant";
@@ -24,12 +34,18 @@ const API_URL = (
 ).replace(/\/$/, "");
 
 export default function Home() {
+  const router = useRouter();
+  const [authReady, setAuthReady] = useState(false);
+  const [userId, setUserId] = useState("");
+  const [userEmail, setUserEmail] = useState("");
+  const [accessToken, setAccessToken] = useState("");
+  const [chats, setChats] = useState<ChatSummary[]>([]);
+  const [loadingChats, setLoadingChats] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [pendingFiles, setPendingFiles] = useState<UploadedFile[]>([]);
-  const [hasSessionFiles, setHasSessionFiles] = useState(false);
   const [sessionId, setSessionId] = useState("");
   const [error, setError] = useState("");
 
@@ -38,7 +54,135 @@ export default function Home() {
 
   useEffect(() => {
     setSessionId(crypto.randomUUID());
-  }, []);
+
+    let active = true;
+
+    void supabase.auth.getSession().then(({ data }) => {
+      if (!active) return;
+      const session = data.session;
+      if (!session) {
+        router.replace("/login");
+        return;
+      }
+      setUserId(session.user.id);
+      setUserEmail(session.user.email || "");
+      setAccessToken(session.access_token);
+      setAuthReady(true);
+    });
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (!active) return;
+      if (!session) {
+        setAccessToken("");
+        setUserId("");
+        setUserEmail("");
+        setChats([]);
+        router.replace("/login");
+        return;
+      }
+      setUserId(session.user.id);
+      setUserEmail(session.user.email || "");
+      setAccessToken(session.access_token);
+      setAuthReady(true);
+    });
+
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
+  }, [router]);
+
+  async function getValidAccessToken(): Promise<string> {
+    const { data } = await supabase.auth.getSession();
+    const token = data.session?.access_token || accessToken;
+    if (!token) {
+      router.replace("/login");
+      throw new Error("Please sign in to continue.");
+    }
+    return token;
+  }
+
+  async function refreshChats() {
+    try {
+      const list = await fetchUserChats();
+      setChats(list);
+    } catch {
+      // Keep existing list if background refresh fails
+    }
+  }
+
+  useEffect(() => {
+    if (!authReady || !userId) return;
+
+    let active = true;
+    setLoadingChats(true);
+    void fetchUserChats()
+      .then((list) => {
+        if (active) setChats(list);
+      })
+      .catch(() => { })
+      .finally(() => {
+        if (active) setLoadingChats(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [authReady, userId]);
+
+  async function handleSignOut() {
+    await supabase.auth.signOut();
+    router.replace("/login");
+  }
+
+  async function selectChat(chatId: string) {
+    if (loading || uploading || chatId === sessionId) return;
+    setError("");
+    setPendingFiles([]);
+    setSessionId(chatId);
+    try {
+      const loaded = await fetchChatMessages(chatId);
+      setMessages(loaded);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to load chat history."
+      );
+    }
+  }
+
+  async function handleDeleteChat(chatId: string) {
+    if (loading || uploading) return;
+    setError("");
+
+    try {
+      await deleteChat(chatId);
+      setChats((prev) => prev.filter((c) => c.id !== chatId));
+
+      void getValidAccessToken()
+        .then((token) =>
+          fetch(`${API_URL}/session/${encodeURIComponent(chatId)}`, {
+            method: "DELETE",
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
+          })
+        )
+        .catch(() => { });
+
+      if (chatId === sessionId) {
+        setSessionId(crypto.randomUUID());
+        setMessages([]);
+        setPendingFiles([]);
+        setInput("");
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to delete chat."
+      );
+    }
+  }
 
   function getActiveSessionId(): string {
     if (sessionId) return sessionId;
@@ -69,10 +213,19 @@ export default function Home() {
     setError("");
 
     try {
+      const token = await getValidAccessToken();
       const response = await fetch(`${API_URL}/upload`, {
         method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
         body: formData,
       });
+
+      if (response.status === 401) {
+        router.replace("/login");
+        throw new Error("Session expired. Please sign in again.");
+      }
 
       if (!response.ok) {
         const data = await response.json().catch(() => ({}));
@@ -92,7 +245,6 @@ export default function Home() {
           chunks: typeof data.chunks === "number" ? data.chunks : 0,
         },
       ]);
-      setHasSessionFiles(true);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to upload file."
@@ -127,10 +279,12 @@ export default function Home() {
     setError("");
 
     try {
+      const token = await getValidAccessToken();
       const response = await fetch(`${API_URL}/chat/stream`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
           session_id: activeSessionId,
@@ -141,6 +295,11 @@ export default function Home() {
           })),
         }),
       });
+
+      if (response.status === 401) {
+        router.replace("/login");
+        throw new Error("Session expired. Please sign in again.");
+      }
 
       if (!response.ok) {
         const data = await response.json().catch(() => ({}));
@@ -196,8 +355,8 @@ export default function Home() {
         if (payload.type === "done") {
           finalSources = Array.isArray(payload.sources)
             ? payload.sources.filter(
-                (src): src is string => typeof src === "string"
-              )
+              (src): src is string => typeof src === "string"
+            )
             : [];
           setMessages([
             ...updatedMessages,
@@ -232,6 +391,21 @@ export default function Home() {
       if (!streamedReply) {
         throw new Error("The AI returned an empty response.");
       }
+
+      if (userId) {
+        try {
+          await ensureChatExists(activeSessionId, userId, userMessage.content);
+          await saveMessage(activeSessionId, userId, userMessage);
+          await saveMessage(activeSessionId, userId, {
+            role: "assistant",
+            content: streamedReply,
+            sources: finalSources,
+          });
+          await refreshChats();
+        } catch {
+          // Do not discard the visible reply if background persistence fails.
+        }
+      }
     } catch (err) {
       setError(
         err instanceof Error
@@ -254,22 +428,23 @@ export default function Home() {
     void sendMessage(input);
   }
 
-  // Start a fresh conversation and clear session vectors
+  // Start a fresh conversation without deleting saved history
   function newChat() {
     if (loading || uploading) return;
-
-    if (hasSessionFiles && sessionId) {
-      void fetch(`${API_URL}/session/${encodeURIComponent(sessionId)}`, {
-        method: "DELETE",
-      }).catch(() => {});
-    }
 
     setSessionId(crypto.randomUUID());
     setMessages([]);
     setPendingFiles([]);
-    setHasSessionFiles(false);
     setInput("");
     setError("");
+  }
+
+  if (!authReady) {
+    return (
+      <div className="flex h-dvh items-center justify-center bg-[#171717] text-neutral-400">
+        Loading workspace...
+      </div>
+    );
   }
 
   return (
@@ -291,20 +466,75 @@ export default function Home() {
           + New Chat
         </button>
 
-        <p className="mt-8 text-xs text-neutral-500">
-          YOUR ASSISTANT
+        <p className="mt-6 text-xs text-neutral-500">
+          CHAT HISTORY
         </p>
 
-        <p className="mt-3 text-sm text-neutral-300">
-          General AI Assistant
-        </p>
+        <div className="mt-2 min-h-0 flex-1 space-y-1 overflow-y-auto pr-1">
+          {loadingChats && (
+            <p className="px-2 py-1 text-xs text-neutral-500">
+              Loading chats...
+            </p>
+          )}
+          {!loadingChats && chats.length === 0 && (
+            <p className="px-2 py-1 text-xs text-neutral-500">
+              No saved chats yet
+            </p>
+          )}
+          {chats.map((chat) => {
+            const isActive = chat.id === sessionId;
+            return (
+              <div
+                key={chat.id}
+                className={`group flex items-center justify-between gap-1 rounded-lg px-2.5 py-2 text-sm ${isActive
+                    ? "bg-neutral-800 text-white"
+                    : "text-neutral-300 hover:bg-neutral-900"
+                  }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => void selectChat(chat.id)}
+                  disabled={loading || uploading}
+                  className="min-w-0 flex-1 truncate text-left"
+                  title={chat.title}
+                >
+                  {chat.title}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteChat(chat.id)}
+                  disabled={loading || uploading}
+                  aria-label={`Delete ${chat.title}`}
+                  title="Delete chat"
+                  className="shrink-0 rounded px-1.5 py-0.5 text-xs text-neutral-500 opacity-0 transition hover:bg-neutral-700 hover:text-red-400 group-hover:opacity-100"
+                >
+                  ✕
+                </button>
+              </div>
+            );
+          })}
+        </div>
 
-        <p className="mt-2 text-xs text-neutral-500">
+        <p className="mt-3 text-xs text-neutral-500">
           Supports PDF, DOCX & Image OCR
         </p>
 
-        <div className="mt-auto text-sm text-neutral-500">
-          Powered by Groq & Pinecone
+        <div className="mt-auto space-y-3 border-t border-neutral-800 pt-4">
+          {userEmail && (
+            <p className="truncate text-xs text-neutral-400" title={userEmail}>
+              {userEmail}
+            </p>
+          )}
+          <button
+            type="button"
+            onClick={() => void handleSignOut()}
+            className="w-full rounded-lg border border-neutral-700 px-3 py-2 text-left text-xs text-neutral-300 hover:bg-neutral-800"
+          >
+            Sign Out
+          </button>
+          <div className="text-xs text-neutral-500">
+            Powered by Groq & Pinecone
+          </div>
         </div>
       </aside>
 
@@ -318,15 +548,25 @@ export default function Home() {
             AI Assistant
           </h2>
 
-          <button
-            onClick={newChat}
-            disabled={loading || uploading}
-            className="rounded-lg border border-neutral-700
-                       px-3 py-2 text-sm md:hidden
-                       disabled:opacity-50"
-          >
-            New Chat
-          </button>
+          <div className="flex items-center gap-2 md:hidden">
+            <button
+              onClick={newChat}
+              disabled={loading || uploading}
+              className="rounded-lg border border-neutral-700
+                         px-3 py-2 text-sm
+                         disabled:opacity-50"
+            >
+              New Chat
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              className="rounded-lg border border-neutral-700
+                         px-3 py-2 text-sm text-neutral-300"
+            >
+              Sign Out
+            </button>
+          </div>
         </header>
 
         {/* Messages */}
@@ -390,8 +630,8 @@ export default function Home() {
 
                 <div
                   className={`max-w-[85%] break-words leading-relaxed ${message.role === "user"
-                      ? "whitespace-pre-wrap rounded-2xl bg-neutral-700 px-4 py-3"
-                      : "min-w-0 flex-1 py-1 text-neutral-100"
+                    ? "whitespace-pre-wrap rounded-2xl bg-neutral-700 px-4 py-3"
+                    : "min-w-0 flex-1 py-1 text-neutral-100"
                     }`}
                 >
                   {message.role === "assistant" ? (

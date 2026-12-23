@@ -107,7 +107,7 @@ def sanitize_session_id(session_id: str) -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9_-]", "-", session_id.strip())
     if not cleaned:
         raise ValueError("session_id must not be empty")
-    return cleaned[:64]
+    return cleaned[:128]
 
 
 @lru_cache(maxsize=1)
