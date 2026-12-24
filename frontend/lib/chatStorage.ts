@@ -1,17 +1,5 @@
 import { supabase } from "@/lib/supabase";
-
-export type ChatSummary = {
-  id: string;
-  title: string;
-  updated_at: string;
-};
-
-export type ChatMessageRecord = {
-  role: "user" | "assistant";
-  content: string;
-  attachments?: string[];
-  sources?: string[];
-};
+import type { ChatSummary, Message } from "@/types/chat";
 
 function buildChatTitle(firstMessage: string): string {
   const normalized = firstMessage.replace(/\s+/g, " ").trim();
@@ -29,9 +17,7 @@ export async function fetchUserChats(): Promise<ChatSummary[]> {
   return (data ?? []) as ChatSummary[];
 }
 
-export async function fetchChatMessages(
-  chatId: string
-): Promise<ChatMessageRecord[]> {
+export async function fetchChatMessages(chatId: string): Promise<Message[]> {
   const { data, error } = await supabase
     .from("messages")
     .select("role, content, attachments, sources")
@@ -74,7 +60,7 @@ export async function ensureChatExists(
 export async function saveMessage(
   chatId: string,
   userId: string,
-  message: ChatMessageRecord
+  message: Message
 ): Promise<void> {
   const { error: msgError } = await supabase.from("messages").insert({
     chat_id: chatId,
