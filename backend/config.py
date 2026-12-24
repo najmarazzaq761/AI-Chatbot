@@ -21,9 +21,14 @@ GEMINI_EMBEDDING_MODEL = os.getenv(
 )
 
 PINECONE_INDEX_NAME = os.getenv("PINECONE_INDEX_NAME", "chatbot-rag")
+PINECONE_INDEX_NAME2 = os.getenv("PINECONE_INDEX_NAME2", "databiqs-rag")
 PINECONE_CLOUD = os.getenv("PINECONE_CLOUD", "aws")
 PINECONE_REGION = os.getenv("PINECONE_REGION", "us-east-1")
 DEFAULT_EMBEDDING_DIMENSION = int(os.getenv("PINECONE_DIMENSION", "768"))
+
+DATABIQS_BASE_URL = os.getenv("DATABIQS_BASE_URL", "https://www.databiqs.com/")
+DATABIQS_NAMESPACE = "databiqs"
+PINECONE_INDEX_NAME2 = os.getenv("PINECONE_INDEX_NAME2", "databiqs-rag")
 
 CORS_ORIGINS = [
     "https://ai-chatbot-ecru-three-19.vercel.app",

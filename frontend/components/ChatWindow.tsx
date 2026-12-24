@@ -2,11 +2,12 @@
 
 import { useEffect, useRef } from "react";
 import type { ChangeEvent, FormEvent } from "react";
+import Link from "next/link";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Message, UploadedFile } from "@/types/chat";
 
-const QUICK_PROMPTS = [
+const DEFAULT_QUICK_PROMPTS = [
   "Explain Python",
   "What is an API?",
   "Help me learn programming",
@@ -17,12 +18,20 @@ type ChatWindowProps = {
   messages: Message[];
   input: string;
   loading: boolean;
-  uploading: boolean;
-  pendingFiles: UploadedFile[];
+  uploading?: boolean;
+  pendingFiles?: UploadedFile[];
   error: string;
+  title?: string;
+  welcomeTitle?: string;
+  welcomeSubtitle?: string;
+  placeholder?: string;
+  quickPrompts?: string[];
+  allowUpload?: boolean;
+  mobileSwitchHref?: string;
+  mobileSwitchLabel?: string;
   onInputChange: (value: string) => void;
   onSendMessage: (text: string) => void;
-  onFileChange: (event: ChangeEvent<HTMLInputElement>) => void;
+  onFileChange?: (event: ChangeEvent<HTMLInputElement>) => void;
   onNewChat: () => void;
   onSignOut: () => void;
 };
@@ -31,9 +40,17 @@ export default function ChatWindow({
   messages,
   input,
   loading,
-  uploading,
-  pendingFiles,
+  uploading = false,
+  pendingFiles = [],
   error,
+  title = "AI Assistant",
+  welcomeTitle = "How can I help you?",
+  welcomeSubtitle = "Ask me anything, and let's learn together.",
+  placeholder = "Ask anything or upload a PDF, DOCX, or image...",
+  quickPrompts = DEFAULT_QUICK_PROMPTS,
+  allowUpload = true,
+  mobileSwitchHref = "/databiqs",
+  mobileSwitchLabel = "Databiqs",
   onInputChange,
   onSendMessage,
   onFileChange,
@@ -58,7 +75,15 @@ export default function ChatWindow({
     <main className="flex min-w-0 flex-1 flex-col">
       {/* Header */}
       <header className="flex items-center justify-between border-b border-neutral-800 p-4">
-        <h2 className="font-semibold">AI Assistant</h2>
+        <div className="flex items-center gap-3">
+          <Link
+            href={mobileSwitchHref}
+            className="rounded-lg border border-emerald-700/60 bg-emerald-950/40 px-2.5 py-1 text-xs font-medium text-emerald-300 md:hidden"
+          >
+            {mobileSwitchLabel}
+          </Link>
+          <h2 className="font-semibold">{title}</h2>
+        </div>
 
         <div className="flex items-center gap-2 md:hidden">
           <button
@@ -85,14 +110,12 @@ export default function ChatWindow({
             <div className="m-auto w-full py-10 text-center">
               <div className="mb-4 text-5xl">✳</div>
               <h2 className="mb-3 text-3xl font-semibold">
-                How can I help you?
+                {welcomeTitle}
               </h2>
-              <p className="text-neutral-400">
-                Ask me anything, and let&apos;s learn together.
-              </p>
+              <p className="text-neutral-400">{welcomeSubtitle}</p>
 
               <div className="mt-8 flex flex-wrap justify-center gap-3">
-                {QUICK_PROMPTS.map((question) => (
+                {quickPrompts.map((question) => (
                   <button
                     key={question}
                     onClick={() => onSendMessage(question)}
@@ -151,18 +174,6 @@ export default function ChatWindow({
                         {message.content}
                       </ReactMarkdown>
                     </div>
-                    {message.sources && message.sources.length > 0 && (
-                      <div className="mt-3 flex flex-wrap gap-1.5">
-                        {message.sources.map((src) => (
-                          <span
-                            key={src}
-                            className="rounded-md border border-neutral-700 bg-neutral-800/80 px-2 py-0.5 text-xs text-neutral-400"
-                          >
-                            {src}
-                          </span>
-                        ))}
-                      </div>
-                    )}
                   </>
                 ) : (
                   <>
@@ -223,33 +234,37 @@ export default function ChatWindow({
           </p>
         )}
 
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept=".pdf,.docx,.png,.jpg,.jpeg"
-          onChange={onFileChange}
-          className="hidden"
-        />
+        {allowUpload && onFileChange && (
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".pdf,.docx,.png,.jpg,.jpeg"
+            onChange={onFileChange}
+            className="hidden"
+          />
+        )}
 
         <form
           onSubmit={handleSubmit}
           className="flex items-end gap-3 rounded-2xl border border-neutral-700 bg-neutral-800 p-3"
         >
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={busy}
-            title="Upload PDF, DOCX, or Image (PNG/JPG/JPEG)"
-            aria-label="Upload document or image"
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-neutral-600 text-lg text-neutral-200 hover:bg-neutral-700 disabled:opacity-30"
-          >
-            +
-          </button>
+          {allowUpload && (
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={busy}
+              title="Upload PDF, DOCX, or Image (PNG/JPG/JPEG)"
+              aria-label="Upload document or image"
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-neutral-600 text-lg text-neutral-200 hover:bg-neutral-700 disabled:opacity-30"
+            >
+              +
+            </button>
+          )}
 
           <textarea
             value={input}
             onChange={(event) => onInputChange(event.target.value)}
-            placeholder="Ask anything or upload a PDF, DOCX, or image..."
+            placeholder={placeholder}
             aria-label="Your message"
             rows={2}
             maxLength={20000}

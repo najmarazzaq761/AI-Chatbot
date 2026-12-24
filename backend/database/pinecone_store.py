@@ -45,20 +45,22 @@ def get_pinecone_client() -> Pinecone:
     return Pinecone(api_key=pinecone_api_key)
 
 
-@lru_cache(maxsize=1)
-def get_pinecone_index_and_dimension() -> tuple[Any, int]:
+@lru_cache(maxsize=4)
+def get_pinecone_index_and_dimension(
+    index_name: str = PINECONE_INDEX_NAME,
+) -> tuple[Any, int]:
     """Ensure the Pinecone index exists and return (Index, dimension)."""
     pc = get_pinecone_client()
 
-    if not pc.has_index(PINECONE_INDEX_NAME):
+    if not pc.has_index(index_name):
         pc.create_index(
-            name=PINECONE_INDEX_NAME,
+            name=index_name,
             dimension=DEFAULT_EMBEDDING_DIMENSION,
             metric="cosine",
             spec=ServerlessSpec(cloud=PINECONE_CLOUD, region=PINECONE_REGION),
         )
         for _ in range(30):
-            desc = pc.describe_index(PINECONE_INDEX_NAME)
+            desc = pc.describe_index(index_name)
             status = getattr(desc, "status", None) or {}
             is_ready = (
                 status.get("ready", False)
@@ -70,17 +72,19 @@ def get_pinecone_index_and_dimension() -> tuple[Any, int]:
             time.sleep(1)
         dimension = DEFAULT_EMBEDDING_DIMENSION
     else:
-        description = pc.describe_index(PINECONE_INDEX_NAME)
+        description = pc.describe_index(index_name)
         dimension = int(description.dimension or DEFAULT_EMBEDDING_DIMENSION)
 
-    return pc.Index(PINECONE_INDEX_NAME), dimension
+    return pc.Index(index_name), dimension
 
 
-@lru_cache(maxsize=1)
-def get_embeddings() -> GoogleGenerativeAIEmbeddings:
-    """Return a cached Gemini Embedding 2 model matched to the Pinecone dimension."""
+@lru_cache(maxsize=4)
+def get_embeddings(
+    index_name: str = PINECONE_INDEX_NAME,
+) -> GoogleGenerativeAIEmbeddings:
+    """Return a cached Gemini Embedding 2 model matched to the Pinecone index dimension."""
     gemini_api_key = get_gemini_api_key()
-    _, dimension = get_pinecone_index_and_dimension()
+    _, dimension = get_pinecone_index_and_dimension(index_name)
     return GoogleGenerativeAIEmbeddings(
         model=GEMINI_EMBEDDING_MODEL,
         google_api_key=gemini_api_key,
@@ -120,20 +124,38 @@ class PineconeSessionVectorStore(VectorStore):
 
         metadata_list = metadatas or [{} for _ in text_list]
         id_list = ids or [str(uuid.uuid4()) for _ in text_list]
-        vectors = self._embedding.embed_documents(text_list)
 
-        records = []
-        for vec_id, text, vector, meta in zip(
-            id_list, text_list, vectors, metadata_list
-        ):
-            payload = {**meta, "text": text}
-            records.append({"id": vec_id, "values": vector, "metadata": payload})
+        for start in range(0, len(text_list), batch_size):
+            batch_texts = text_list[start : start + batch_size]
+            batch_metas = metadata_list[start : start + batch_size]
+            batch_ids = id_list[start : start + batch_size]
 
-        for start in range(0, len(records), batch_size):
-            self._index.upsert(
-                vectors=records[start : start + batch_size],
-                namespace=self._namespace,
-            )
+            for attempt in range(4):
+                try:
+                    batch_vectors = self._embedding.embed_documents(batch_texts)
+                    break
+                except Exception as exc:
+                    if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+                        if attempt == 3:
+                            raise
+                        time.sleep(62)
+                    else:
+                        raise
+
+            records = [
+                {
+                    "id": vec_id,
+                    "values": vector,
+                    "metadata": {**meta, "text": text},
+                }
+                for vec_id, text, vector, meta in zip(
+                    batch_ids, batch_texts, batch_vectors, batch_metas
+                )
+            ]
+            self._index.upsert(vectors=records, namespace=self._namespace)
+
+            if start + batch_size < len(text_list):
+                time.sleep(1)
 
         return id_list
 
@@ -183,16 +205,45 @@ class PineconeSessionVectorStore(VectorStore):
         return store
 
 
-def get_vector_store(session_id: str) -> PineconeSessionVectorStore:
-    """Create a session-scoped Pinecone vector store."""
+def get_vector_store(
+    session_id: str,
+    index_name: str = PINECONE_INDEX_NAME,
+) -> PineconeSessionVectorStore:
+    """Create a namespace-scoped Pinecone vector store for the given index."""
     namespace = sanitize_session_id(session_id)
-    index, _ = get_pinecone_index_and_dimension()
-    embeddings = get_embeddings()
+    index, _ = get_pinecone_index_and_dimension(index_name)
+    embeddings = get_embeddings(index_name)
     return PineconeSessionVectorStore(
         index=index,
         embedding=embeddings,
         namespace=namespace,
     )
+
+
+def index_namespace_has_documents(
+    namespace: str,
+    index_name: str = PINECONE_INDEX_NAME,
+) -> bool:
+    """Return True if the given Pinecone index/namespace currently holds vectors."""
+    if not os.getenv("PINECONE_API_KEY"):
+        return False
+
+    try:
+        index, _ = get_pinecone_index_and_dimension(index_name)
+        stats = index.describe_index_stats()
+    except Exception:
+        return False
+
+    namespaces = getattr(stats, "namespaces", None) or {}
+    ns_stats = namespaces.get(namespace)
+    if ns_stats is None:
+        return False
+    vector_count = (
+        ns_stats.get("vector_count", 0)
+        if isinstance(ns_stats, dict)
+        else getattr(ns_stats, "vector_count", 0)
+    )
+    return bool(vector_count and vector_count > 0)
 
 
 def session_has_documents(session_id: str) -> bool:

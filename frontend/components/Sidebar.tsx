@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import type { ChatSummary } from "@/types/chat";
 
 type SidebarProps = {
@@ -27,6 +28,15 @@ export default function Sidebar({
 }: SidebarProps) {
   return (
     <aside className="hidden w-64 flex-col bg-[#101010] p-4 md:flex">
+      <div className="mb-4 flex items-center justify-between gap-2">
+        <Link
+          href="/databiqs"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-700/60 bg-emerald-950/40 px-3 py-1.5 text-xs font-medium text-emerald-300 transition hover:bg-emerald-900/60"
+        >
+          Databiqs Chatbot →
+        </Link>
+      </div>
+
       <h1 className="mb-6 text-xl font-bold">✳ AI Assistant</h1>
 
       <button

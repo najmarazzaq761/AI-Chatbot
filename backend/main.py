@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 
 from config import CORS_ORIGIN_REGEX, CORS_ORIGINS, get_groq_api_key  # noqa: E402
 from routes.chat import router as chat_router  # noqa: E402
+from routes.databiqs import router as databiqs_router  # noqa: E402
 from routes.files import router as files_router  # noqa: E402
 
 # Validate required startup key
@@ -30,3 +31,4 @@ app.add_middleware(
 
 app.include_router(chat_router)
 app.include_router(files_router)
+app.include_router(databiqs_router)

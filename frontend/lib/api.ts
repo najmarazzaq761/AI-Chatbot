@@ -48,23 +48,32 @@ export async function uploadFile(
 }
 
 export async function streamChat(params: {
-  sessionId: string;
-  fileIds: string[];
+  sessionId?: string;
+  fileIds?: string[];
   messages: Message[];
   token: string;
+  endpoint?: string;
   onToken: (fullReply: string) => void;
   onDone: (fullReply: string, sources: string[]) => void;
 }): Promise<{ reply: string; sources: string[] }> {
-  const { sessionId, fileIds, messages, token, onToken, onDone } = params;
+  const {
+    sessionId,
+    fileIds = [],
+    messages,
+    token,
+    endpoint = "/chat/stream",
+    onToken,
+    onDone,
+  } = params;
 
-  const response = await fetch(`${API_URL}/chat/stream`, {
+  const response = await fetch(`${API_URL}${endpoint}`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify({
-      session_id: sessionId,
+      ...(sessionId ? { session_id: sessionId } : {}),
       file_ids: fileIds.length > 0 ? fileIds : null,
       messages: messages.map(({ role, content }) => ({ role, content })),
     }),

@@ -10,6 +10,9 @@ langchain-core
 langchain-text-splitters
 langchain-groq
 langchain-google-genai
+langchain-community
+beautifulsoup4
+playwright
 pinecone
 pymupdf
 python-docx
